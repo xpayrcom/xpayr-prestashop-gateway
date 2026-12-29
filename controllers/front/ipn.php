@@ -26,30 +26,29 @@ class XpayrIpnModuleFrontController extends ModuleFrontController
             $this->respond(503, ['ok' => false, 'error' => 'webhook_secret_not_configured']);
             return;
         }
-        {
-            $headerSig = isset($_SERVER['HTTP_X_XPAYR_SIGNATURE']) ? (string) $_SERVER['HTTP_X_XPAYR_SIGNATURE'] : '';
-            if ($headerSig === '') {
-                $this->respond(401, ['ok' => false, 'error' => 'missing_signature']);
-                return;
-            }
+        require_once dirname(__FILE__) . '/../../classes/XpayrWebhookGuard.php';
 
-            $expected = hash_hmac('sha256', (string) $raw, $secret);
-            if (!hash_equals($expected, $headerSig)) {
-                $this->module->debug('ipn: invalid signature');
-                $this->respond(401, ['ok' => false, 'error' => 'invalid_signature']);
-                return;
-            }
+        $headerSig = isset($_SERVER['HTTP_X_XPAYR_SIGNATURE']) ? (string) $_SERVER['HTTP_X_XPAYR_SIGNATURE'] : '';
+        if (!XpayrWebhookGuard::verifySignature($raw, $headerSig, $secret)) {
+            $this->module->debug('ipn: invalid signature');
+            $this->respond(401, ['ok' => false, 'error' => 'invalid_signature']);
+            return;
         }
 
-        $event = strtolower((string) ($data['event'] ?? ''));
-        $metadata = isset($data['metadata']) && is_array($data['metadata']) ? $data['metadata'] : [];
-        $orderId = (int) ($metadata['prestashop_order_id'] ?? 0);
-        if ($orderId <= 0 && isset($data['order_id'])) {
-            $orderId = (int) $data['order_id'];
+        $eventData = XpayrWebhookGuard::parseEvent($raw);
+        if ($eventData === null) {
+            $this->respond(400, ['ok' => false, 'error' => 'invalid_json']);
+            return;
         }
 
-        if ($orderId <= 0) {
+        $event = $eventData['type'];
+        $orderId = (int) ($eventData['metadata']['prestashop_order_id'] ?? 0);
+        if ($orderId <= 0 || $eventData['session_id'] === '') {
             $this->respond(400, ['ok' => false, 'error' => 'missing_order_id']);
+            return;
+        }
+        if (!in_array($event, ['payment.completed', 'payment.failed', 'payment.expired'], true)) {
+            $this->respond(200, ['ok' => true, 'ignored' => true]);
             return;
         }
 
@@ -59,17 +58,59 @@ class XpayrIpnModuleFrontController extends ModuleFrontController
             return;
         }
 
+        // A valid signature is not enough: ask the XPayr API about this session and make sure
+        // it belongs to this order, is live, and covers the order total.
+        $apiSecret = trim((string) Configuration::get('XPAYR_SECRET_KEY'));
+        $api = XpayrWebhookGuard::fetchSession((string) Configuration::get('XPAYR_API_BASE_URL'), $apiSecret, $eventData['session_id']);
+        if (empty($api['ok'])) {
+            $this->module->debug('ipn: XPayr API could not confirm session ' . $eventData['session_id']);
+            $this->respond(503, ['ok' => false, 'error' => 'api_unavailable']);
+            return;
+        }
+
+        $verdict = XpayrWebhookGuard::evaluate($eventData, $api, [
+            'order_ref' => (string) $orderId,
+            'ref_keys' => ['prestashop_order_id'],
+            'order_total' => (float) $order->total_paid,
+            'currency' => (string) Configuration::get('XPAYR_CURRENCY'),
+            'secret_key' => $apiSecret,
+            'stored_session' => '',
+            'require_paid' => $event === 'payment.completed',
+        ]);
+        if (empty($verdict['ok'])) {
+            $this->module->debug('ipn: rejected order=' . $orderId . ' reason=' . $verdict['reason']);
+            $this->addPrivateMessage($order, 'XPayr webhook rejected: ' . $verdict['reason']);
+            $this->respond(409, ['ok' => false, 'error' => 'rejected', 'reason' => $verdict['reason']]);
+            return;
+        }
+
+        $pendingStatus = (int) Configuration::get('XPAYR_STATUS_PENDING');
+        if ($pendingStatus <= 0) {
+            $pendingStatus = (int) Configuration::get('PS_OS_PREPARATION');
+        }
+        $currentStatus = (int) $order->getCurrentState();
         $targetStatus = $this->resolveStatusFromEvent($event);
+
+        if ($targetStatus > 0 && $currentStatus === $targetStatus) {
+            $this->respond(200, ['ok' => true, 'already' => true]);
+            return;
+        }
+        if ($currentStatus !== $pendingStatus) {
+            // Paid, cancelled, shipped or refunded orders are never changed by a webhook.
+            $this->respond(200, ['ok' => true, 'ignored' => 'order_not_awaiting_payment']);
+            return;
+        }
+
         if ($targetStatus > 0) {
             $history = new OrderHistory();
             $history->id_order = (int) $order->id;
             $history->changeIdOrderState($targetStatus, (int) $order->id);
+            $history->add();
         }
 
-        $tx = (string) ($data['tx_hash'] ?? ($data['transaction_hash'] ?? ''));
-        $note = 'XPayr webhook event=' . ($event ?: 'unknown');
-        if ($tx !== '') {
-            $note .= ' tx=' . $tx;
+        $note = 'XPayr webhook event=' . $event . ' session=' . $eventData['session_id'];
+        if ($eventData['tx_hash'] !== '') {
+            $note .= ' tx=' . preg_replace('/[^A-Za-z0-9]/', '', $eventData['tx_hash']);
         }
         $this->addPrivateMessage($order, $note);
 

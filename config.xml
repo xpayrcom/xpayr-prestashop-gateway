@@ -2,7 +2,7 @@
 <module>
   <name>xpayr</name>
   <displayName><![CDATA[XPayr Gateway]]></displayName>
-  <version><![CDATA[1.0.0]]></version>
+  <version><![CDATA[1.0.2]]></version>
   <description><![CDATA[Accept crypto payments with XPayr.]]></description>
   <author><![CDATA[XPayr]]></author>
   <tab><![CDATA[payments_gateways]]></tab>
